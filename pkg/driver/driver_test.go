@@ -30,19 +30,30 @@ func TestImportFromCookie(t *testing.T) {
 }
 
 func TestLoginErr(t *testing.T) {
+	requireIntegration(t)
 	assert.Error(t, New().ImportCredential(&Credential{}).LoginCheck())
 }
 
 func TestBadCookie(t *testing.T) {
+	requireIntegration(t)
 	assert.Error(t, New().ImportCredential(&Credential{}).CookieCheck())
 }
 
 func teardown(t *testing.T) func(t *testing.T) {
+	requireIntegration(t)
+
 	cr := &Credential{}
 	assert.Nil(t, cr.FromCookie(cookieStr))
 	client = New(UA(UA115Browser), WithDebug(), WithTrace()).ImportCredential(cr)
 	assert.Nil(t, client.CookieCheck())
 	return func(t *testing.T) {}
+}
+
+func requireIntegration(t *testing.T) {
+	t.Helper()
+	if os.Getenv("RUN_115_INTEGRATION") != "1" {
+		t.Skip("real 115 API tests are disabled; set RUN_115_INTEGRATION=1 to enable them")
+	}
 }
 
 func TestListRecycleBin(t *testing.T) {
@@ -223,6 +234,8 @@ func TestGetUploadInfo(t *testing.T) {
 }
 
 func TestGetUPloadEndpoint(t *testing.T) {
+	requireIntegration(t)
+
 	result := UploadEndpointResp{}
 	assert.NoError(t, New().GetUploadEndpoint(&result))
 	assert.NotEmpty(t, result)

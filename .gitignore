@@ -22,8 +22,5 @@
 # Build output
 bin/
 
-# Local development notes (not distributed)
-UPLOAD_DEVLOG.md
-
 # ZCode workspace
 .zcode/
