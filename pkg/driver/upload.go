@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -18,8 +19,12 @@ import (
 	hash "github.com/SheltonZhu/115driver/pkg/crypto"
 	cipher "github.com/SheltonZhu/115driver/pkg/crypto/ec115"
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
-	"github.com/pkg/errors"
+	pkgerrors "github.com/pkg/errors"
 )
+
+var errUploadControlResponse = stderrors.New("invalid upload control response")
+
+const maxUploadControlAttempts = 3
 
 // GetDigestResult get digest of file or stream
 func (c *Pan115Client) GetDigestResult(r io.Reader) (*hash.DigestResult, error) {
@@ -223,7 +228,7 @@ func (c *Pan115Client) RapidUpload(fileSize int64, fileName, dirID, preID, fileI
 	form.Set("topupload", "true")
 
 	signKey, signVal := "", ""
-	for retry := true; retry; {
+	for attempt := 0; ; attempt++ {
 		t := NowMilli()
 
 		if encodedToken, err = ecdhCipher.EncodeToken(t.ToInt64()); err != nil {
@@ -259,9 +264,21 @@ func (c *Pan115Client) RapidUpload(fileSize int64, fileName, dirID, preID, fileI
 			return nil, err
 		}
 		if decrypted, err = decryptUploadResponse(ecdhCipher, bodyBytes); err != nil {
+			if attempt+1 < maxUploadControlAttempts && isUploadControlResponseError(err) {
+				time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
+				continue
+			}
 			return nil, err
 		}
-		if err = CheckErr(json.Unmarshal(decrypted, &result), &result, resp); err != nil {
+		if err = json.Unmarshal(decrypted, &result); err != nil {
+			err = fmt.Errorf("%w: %w", errUploadControlResponse, err)
+			if attempt+1 < maxUploadControlAttempts {
+				time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
+				continue
+			}
+			return nil, err
+		}
+		if err = CheckErr(nil, &result, resp); err != nil {
 			return nil, err
 		}
 		if result.Status == 7 {
@@ -269,7 +286,7 @@ func (c *Pan115Client) RapidUpload(fileSize int64, fileName, dirID, preID, fileI
 			signKey = result.SignKey
 			signVal, _ = c.UploadDigestRange(r, result.SignCheck)
 		} else {
-			retry = false
+			break
 		}
 		result.SHA1 = fileID
 	}
@@ -287,10 +304,15 @@ func decryptUploadResponse(ecdhCipher *cipher.EcdhCipher, body []byte) ([]byte, 
 	}
 	decrypted, err := ecdhCipher.Decrypt(body)
 	if err != nil {
-		return nil, fmt.Errorf("解密上传接口响应失败 (body %d bytes, head %s): %w",
+		return nil, fmt.Errorf("%w: 解密上传接口响应失败 (body %d bytes, head %s): %w",
+			errUploadControlResponse,
 			len(body), strconv.Quote(previewBytes(body, 120)), err)
 	}
 	return decrypted, nil
+}
+
+func isUploadControlResponseError(err error) bool {
+	return stderrors.Is(err, errUploadControlResponse)
 }
 
 // previewBytes renders at most max bytes, keeping printable characters only.
@@ -395,7 +417,6 @@ func (c *Pan115Client) UploadByMultipart(params *UploadOSSParams, fileSize int64
 		chunks    []oss.FileChunk
 		parts     []oss.UploadPart
 		imur      oss.InitiateMultipartUploadResult
-		ossClient *oss.Client
 		bucket    *oss.Bucket
 		ossToken  *UploadOSSTokenResp
 		bodyBytes []byte
@@ -410,19 +431,7 @@ func (c *Pan115Client) UploadByMultipart(params *UploadOSSParams, fileSize int64
 	}
 
 	newBucket := func() error {
-		if ossToken, err = c.GetOSSToken(); err != nil {
-			return err
-		}
-		if ossClient, err = oss.New(
-			c.getOSSEndpoint(c.UseInternalUpload),
-			ossToken.AccessKeyID,
-			ossToken.AccessKeySecret,
-			oss.EnableMD5(true),
-			oss.EnableCRC(true),
-		); err != nil {
-			return err
-		}
-		bucket, err = ossClient.Bucket(params.Bucket)
+		bucket, ossToken, err = c.newOSSUploadBucket(params)
 		return err
 	}
 	if err = newBucket(); err != nil {
@@ -464,7 +473,7 @@ func (c *Pan115Client) UploadByMultipart(params *UploadOSSParams, fileSize int64
 			}
 
 			buf := make([]byte, chunk.Size)
-			if _, err = f.ReadAt(buf, chunk.Offset); err != nil && !errors.Is(err, io.EOF) {
+			if _, err = f.ReadAt(buf, chunk.Offset); err != nil && !pkgerrors.Is(err, io.EOF) {
 				continue
 			}
 
@@ -478,7 +487,7 @@ func (c *Pan115Client) UploadByMultipart(params *UploadOSSParams, fileSize int64
 			}
 		}
 		if err != nil {
-			return errors.Wrap(err, fmt.Sprintf("上传 %s 的第%d个分片时出现错误：%v", f.Name(), chunk.Number, err))
+			return pkgerrors.Wrap(err, fmt.Sprintf("上传 %s 的第%d个分片时出现错误：%v", f.Name(), chunk.Number, err))
 		}
 		parts = append(parts, part)
 	}
@@ -531,4 +540,26 @@ func OssOption(params *UploadOSSParams, ossToken *UploadOSSTokenResp) []oss.Opti
 		oss.UserAgentHeader(OSSUserAgent),
 	}
 	return options
+}
+
+func (c *Pan115Client) newOSSUploadBucket(params *UploadOSSParams) (*oss.Bucket, *UploadOSSTokenResp, error) {
+	ossToken, err := c.GetOSSToken()
+	if err != nil {
+		return nil, nil, err
+	}
+	ossClient, err := oss.New(
+		c.getOSSEndpoint(c.UseInternalUpload),
+		ossToken.AccessKeyID,
+		ossToken.AccessKeySecret,
+		oss.EnableMD5(true),
+		oss.EnableCRC(true),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	bucket, err := ossClient.Bucket(params.Bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	return bucket, ossToken, nil
 }

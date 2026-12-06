@@ -79,6 +79,22 @@ checkpoint 匹配规则：
 - 目标远端目录变化时，会复用已保存的摘要重新发起新目录上传；已上传分片不会跨目录复用。
 - 分片布局、SDK schema 或目标目录不兼容时，上传会安全地重新开始。
 
+### CLI 跳过无法秒传的大文件
+
+默认情况下，无法秒传（SHA1 未命中）的文件会回退为普通 OSS / 分片上传。上传时可以加 `--skip-non-rapid-over-gb N`：**无法秒传且大于 N GB** 的文件不再上传，直接跳过。
+
+```bash
+# 不超过 5 GB 的文件照常上传；超过 5 GB 且无法秒传的文件跳过
+115driver upload /path/to/dir /remote/dir --skip-non-rapid-over-gb 5
+```
+
+跳过规则：
+
+- 先计算 SHA1 并尝试秒传；能秒传的文件无论多大都会上传，不受该参数影响。
+- 只有“秒传失败”和“大于 N GB”同时成立才跳过。N 可以是小数（如 `0.5`），默认 `0` 表示不跳过。
+- 跳过不算失败：退出码保持成功，文本模式逐个输出 `Skipped: ...`，`--json` 结果中对应条目带 `"skipped": true` 和 `"skip_reason"`。
+- 跳过时不传输任何文件数据，也不会删除已有的续传 checkpoint；之后不带该参数重跑，仍可继续上传或续传。
+
 ### SDK 可持久化分片上传 API
 
 新增 `RapidUploadOrByMultipartResumable`。调用方可以持有 `driver.UploadCheckpoint`，并提供保存回调，在进程中断后恢复上传。
@@ -113,6 +129,7 @@ API 行为：
 - `checkpoint` 传 `nil` 时行为等同于 `RapidUploadOrByMultipart`，但没有持久化回调。
 - `checkpoint.UploadedBytes()` 返回连续前缀分片的总字节数。
 - 可通过 `driver.UploadMultipartWithProgressFunc` 接收累计上传字节数，用于展示进度条。
+- 可通过 `driver.UploadMultipartWithFallbackGuard` 在秒传失败后、普通上传开始或续传之前拦截：回调返回 error 时上传立即中止并原样返回该 error，不传输任何文件数据。秒传成功时不会调用回调。
 
 ### 上传响应解析增强
 
@@ -592,6 +609,8 @@ git merge upstream/main
 ```
 
 合并 `pkg/driver/upload.go` 和 `cli/cmd/upload.go` 时需要注意：本分支包含断点续传架构，上游包含大文件 multipart 修复，二者应同时保留。
+
+`--skip-non-rapid-over-gb` 按“新文件承载、钩子最少”实现，没有修改上游文件中的任何既有行。它的逻辑都在 `cli/cmd/upload_skip.go` 和 `pkg/driver/upload_fallback.go`，在 `cli/cmd/upload.go`（4 处）、`pkg/driver/upload_resume.go`（2 处）和 `pkg/driver/option.go`（1 个字段）只有插入式钩子；合并后请对照 [`DEVLOG.md`](DEVLOG.md) 第 10 节确认钩子仍在。
 
 ## 参与贡献
 

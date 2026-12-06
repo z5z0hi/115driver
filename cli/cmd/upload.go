@@ -97,6 +97,10 @@ one.`,
 			}
 		}
 		if failed == 0 {
+			if len(items) == 1 && len(up.outcomes) == 1 && up.outcomes[0].Skipped {
+				printer.PrintSuccess(up.outcomes[0])
+				return nil
+			}
 			if len(items) == 1 && !items[0].info.IsDir() {
 				printer.PrintSuccess(map[string]interface{}{
 					"local_path": items[0].absPath,
@@ -128,6 +132,8 @@ type uploadOutcome struct {
 	RemoteDir string `json:"remote_dir"`
 	Size      int64  `json:"size"`
 	Error     string `json:"error,omitempty"`
+	Skipped   bool   `json:"skipped,omitempty"`
+	Reason    string `json:"skip_reason,omitempty"`
 }
 
 type uploader struct {
@@ -257,6 +263,7 @@ func (u *uploader) doUploadFile(dirID, absPath string, info os.FileInfo) error {
 
 	// 进度条在传输真正开始后才创建（懒加载）：计算 hash 期间不显示误导性的 0% 进度条
 	var opts []driver.UploadMultipartOption
+	opts = append(opts, nonRapidSkipOptions()...)
 	if !u.jsonMode {
 		var bar *pb.ProgressBar
 		defer func() { output.FinishProgress(bar) }()
@@ -282,6 +289,10 @@ func (u *uploader) doUploadFile(dirID, absPath string, info os.FileInfo) error {
 }
 
 func (u *uploader) record(localPath, remoteDir string, size int64, err error) {
+	if skip, ok := asSkippedUpload(err); ok {
+		u.recordSkipped(localPath, remoteDir, size, skip)
+		return
+	}
 	o := uploadOutcome{LocalPath: localPath, RemoteDir: remoteDir, Size: size}
 	if err != nil {
 		o.Error = err.Error()

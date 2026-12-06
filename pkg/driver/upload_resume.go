@@ -126,6 +126,9 @@ func (cp *UploadCheckpoint) sessionFor(dirID, fileName string, fileSize int64, c
 // called after the OSS session is created and after each completed part so
 // the caller can persist ckpt. The caller is responsible for removing any
 // persisted checkpoint once this function returns nil.
+//
+// To veto the regular upload (e.g. to skip files above a size threshold that
+// cannot be rapid-uploaded), pass [UploadMultipartWithFallbackGuard].
 func (c *Pan115Client) RapidUploadOrByMultipartResumable(
 	dirID, fileName string, fileSize int64, f *os.File,
 	ckpt *UploadCheckpoint,
@@ -184,6 +187,11 @@ func (c *Pan115Client) RapidUploadOrByMultipartResumable(
 			uploadID, params, parts = "", nil, nil
 			continue
 		}
+		if attempt+1 < 3 && digest != nil && isRetryableUploadError(err) {
+			time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
+			uploadID, params, parts = "", nil, nil
+			continue
+		}
 		return err
 	}
 }
@@ -202,6 +210,13 @@ func (c *Pan115Client) resumableMultipartOnce(
 	parts []UploadedPart,
 	options *UploadMultipartOptions,
 ) error {
+	// A live OSS session only exists because rapid upload failed earlier, so
+	// the fallback guard also gets a say before the transfer is resumed.
+	if params != nil {
+		if err := options.checkFallbackGuard(fileSize); err != nil {
+			return err
+		}
+	}
 	if params == nil {
 		// (Re-)initiate the upload, reusing a stored digest when available
 		// to avoid hashing the file again.
@@ -229,6 +244,10 @@ func (c *Pan115Client) resumableMultipartOnce(
 				resetCheckpoint(ckpt) // uploaded; caller should remove it
 			}
 			return errRapidUploaded
+		}
+		// 闪传失败：普通上传开始前征求调用方意见（例如按大小跳过）
+		if err := options.checkFallbackGuard(fileSize); err != nil {
+			return err
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
@@ -258,21 +277,7 @@ func (c *Pan115Client) resumableMultipartOnce(
 		}
 	}
 
-	ossToken, err := c.GetOSSToken()
-	if err != nil {
-		return err
-	}
-	ossClient, err := oss.New(
-		c.getOSSEndpoint(c.UseInternalUpload),
-		ossToken.AccessKeyID,
-		ossToken.AccessKeySecret,
-		oss.EnableMD5(true),
-		oss.EnableCRC(true),
-	)
-	if err != nil {
-		return err
-	}
-	bucket, err := ossClient.Bucket(params.Bucket)
+	bucket, ossToken, err := c.newOSSUploadBucket(params)
 	if err != nil {
 		return err
 	}
@@ -341,6 +346,7 @@ func (c *Pan115Client) resumableMultipartOnce(
 		}
 
 		var part oss.UploadPart
+		refreshToken := false
 		for retry := 0; retry < 3; retry++ { // 出现错误就继续尝试，共尝试3次
 			select {
 			case <-ticker.C:
@@ -349,6 +355,13 @@ func (c *Pan115Client) resumableMultipartOnce(
 					return err
 				}
 			default:
+			}
+			if refreshToken {
+				bucket, ossToken, err = c.newOSSUploadBucket(params)
+				if err != nil {
+					return err
+				}
+				refreshToken = false
 			}
 
 			buf := make([]byte, chunk.Size)
@@ -365,6 +378,9 @@ func (c *Pan115Client) resumableMultipartOnce(
 			}
 			if isOSSNoSuchUpload(err) {
 				return err
+			}
+			if isOSSInvalidSecurityToken(err) {
+				refreshToken = true
 			}
 		}
 		if err != nil {
@@ -436,6 +452,23 @@ func isOSSNoSuchUpload(err error) bool {
 func isOSSPartAlreadyExist(err error) bool {
 	var svcErr oss.ServiceError
 	return errors.As(err, &svcErr) && svcErr.Code == "PartAlreadyExist"
+}
+
+func isOSSInvalidSecurityToken(err error) bool {
+	var svcErr oss.ServiceError
+	return errors.As(err, &svcErr) && svcErr.Code == "InvalidSecurityToken"
+}
+
+func isRetryableUploadError(err error) bool {
+	var svcErr oss.ServiceError
+	if errors.As(err, &svcErr) {
+		switch svcErr.Code {
+		case "CallbackFailed", "InvalidAccessKeyId", "InvalidSecurityToken":
+			return true
+		}
+	}
+	var syntaxErr *json.SyntaxError
+	return errors.Is(err, errUploadControlResponse) || errors.As(err, &syntaxErr)
 }
 
 // reconcileUploadedParts returns the server-authoritative contiguous prefix of

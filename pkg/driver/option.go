@@ -167,6 +167,9 @@ type UploadMultipartOptions struct {
 	// ProgressFunc is invoked after each part finishes uploading with the
 	// cumulative number of bytes already uploaded. Optional.
 	ProgressFunc func(uploadedBytes int64)
+	// FallbackGuard is consulted before a non-rapid (OSS) upload starts or
+	// resumes. Set by [UploadMultipartWithFallbackGuard]. Optional.
+	FallbackGuard func(fileSize int64) error
 }
 
 // DefalutUploadMultipartOptions is deprecated: use DefaultUploadMultipartOptions instead. This function exists for backward compatibility.

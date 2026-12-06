@@ -1,12 +1,16 @@
 package driver
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	cipher "github.com/SheltonZhu/115driver/pkg/crypto/ec115"
 )
 
 func TestContiguousUploadedParts(t *testing.T) {
@@ -116,4 +120,32 @@ func TestIsOSSNoSuchUpload(t *testing.T) {
 	r.False(isOSSNoSuchUpload(oss.ServiceError{Code: "AccessDenied"}))
 	r.False(isOSSNoSuchUpload(errors.New("some network error")))
 	r.False(isOSSNoSuchUpload(nil))
+}
+
+func TestIsRetryableUploadError(t *testing.T) {
+	r := assert.New(t)
+
+	r.True(isRetryableUploadError(oss.ServiceError{Code: "CallbackFailed"}))
+	r.True(isRetryableUploadError(oss.ServiceError{Code: "InvalidAccessKeyId"}))
+	r.True(isRetryableUploadError(oss.ServiceError{Code: "InvalidSecurityToken"}))
+	r.True(isRetryableUploadError(fmt.Errorf("upload: %w", oss.ServiceError{Code: "CallbackFailed"})))
+
+	var syntaxErr *json.SyntaxError
+	jsonDecodeErr := fmt.Errorf("callback: %w", &json.SyntaxError{})
+	r.True(errors.As(jsonDecodeErr, &syntaxErr))
+	r.True(isRetryableUploadError(jsonDecodeErr))
+	r.True(isRetryableUploadError(errUploadControlResponse))
+
+	r.False(isRetryableUploadError(oss.ServiceError{Code: "AccessDenied"}))
+	r.False(isRetryableUploadError(errors.New("fatal upload failure")))
+	r.False(isRetryableUploadError(nil))
+}
+
+func TestDecryptUploadResponseMarksControlErrorsRetryable(t *testing.T) {
+	ecdhCipher, err := cipher.NewEcdhCipher()
+	require.NoError(t, err)
+
+	_, err = decryptUploadResponse(ecdhCipher, []byte("not encrypted"))
+	require.Error(t, err)
+	assert.True(t, isUploadControlResponseError(err))
 }

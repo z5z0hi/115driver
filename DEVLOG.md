@@ -184,6 +184,7 @@ pkg/driver/driver_test.go          修改：真实 API 集成测试增加 RUN_11
 - 目录上传遇到嵌套同名目录是复用语义（cp -r 风格），与顶层的报错语义不同——如需全层级报错可加开关；
 - checkpoint 无过期清理，本地文件删除后的孤儿 checkpoint 会一直留存（体积极小，可在 upload 时顺手清理同 key 过期项）；
 - 进度条粒度是"每片完成"（100KB~几 MB 一跳），如需字节级平滑进度可在 ProgressFunc 内改用流式 reader 统计。
+- `--skip-non-rapid-over-gb` 只作用于 CLI 使用的 `RapidUploadOrByMultipartResumable`；`RapidUploadOrByMultipart` 和 `RapidUploadOrByOSS`（上游文件）不经过守卫，因此 MCP 的 `upload_from_url` / `upload_from_local` 也不受该参数影响。
 
 ## 9. 当前集成状态
 
@@ -196,6 +197,8 @@ fix: upload files of 5GB or more via multipart (#100)
 ```
 
 合并时保留了本地断点续传架构，同时吸收上游对大文件 multipart 上传路径的修复。上游改动与本地增强在 `cli/cmd/upload.go` 和 `pkg/driver/upload.go` 存在历史重叠，后续同步时应优先保留 `RapidUploadOrByMultipartResumable` 体系，再把上游对 multipart 边界的修复映射到该路径。
+
+`--skip-non-rapid-over-gb` 的钩子清单与合并核对方法见第 10.4 节。
 
 ### 默认测试策略
 
@@ -210,3 +213,102 @@ RUN_115_INTEGRATION=1 COOKIE="..." go test ./pkg/driver
 ```
 
 这样做的目的是避免普通开发流程误用真实 Cookie 创建文件、操作离线任务或触发服务端风控。新增真实 API 测试时应使用同一守卫。
+
+---
+
+## 10. 增量：跳过无法秒传的大文件（`--skip-non-rapid-over-gb`）
+
+### 10.1 需求
+
+秒传失败（115 服务器上没有相同 SHA1）的文件默认会回退为普通上传。新增 CLI 参数 `--skip-non-rapid-over-gb N`（单位 GB，可用小数）：**秒传失败且大于 N GB** 的文件不再上传，直接跳过并输出提示。默认 `0` 表示不跳过，行为与之前完全一致。
+
+### 10.2 设计
+
+“是否秒传失败”只有在 `initupload` 返回后才知道，而这一步在 SDK 内部，CLI 无法提前判断，所以在 SDK 的回退点上加一个守卫回调，由 CLI 决定是否放行：
+
+```
+cli/cmd/upload.go  doUploadFile
+  └─ opts += nonRapidSkipOptions()             ← 钩子 1（cli/cmd/upload_skip.go）
+       └─ driver.UploadMultipartWithFallbackGuard(func(fileSize int64) error)
+pkg/driver/upload_resume.go  resumableMultipartOnce
+  ├─ 续传会话恢复前（params != nil）            ← 钩子 2
+  └─ 秒传失败（status=1）后、Seek 之前           ← 钩子 3：guard 返回 error → 立即返回
+cli/cmd/upload.go  record
+  └─ asSkippedUpload(err) → recordSkipped      ← 钩子 4：不计入 failed，输出提示
+```
+
+- **SDK 只提供否决权，不内置策略**：guard 返回的 error 原样透传。CLI 用 `*skippedUpload` 标识“有意跳过”，`record` 据此记为非失败结果；其他调用方可以用同一选项实现不同策略。
+- **续传会话同样经过 guard**：能续传的 OSS 会话必然来自一次失败的秒传，所以恢复传输前应用同一阈值。跳过时保留 checkpoint，之后不带参数重跑仍可续传。
+- **秒传成功不触发 guard**：能秒传的文件再大也照常完成。
+- **跳过不产生任何传输**：守卫在 `GetOSSToken` 之前返回，`onSave` 不会被调用。
+- **非法值在参数解析阶段拒绝**：`nonNegativeFloat` 实现 `pflag.Value`，负数、NaN、Inf 早于鉴权和任何网络请求报错。
+
+### 10.3 输出
+
+文本模式，每个被跳过的文件一行，不算失败（退出码 0）：
+
+```
+Uploading movie.mkv (6.00 GB) — computing SHA1 checksum, please wait...
+Skipped: /data/movie.mkv (6.00 GB): not eligible for rapid upload and larger than 5 GB (--skip-non-rapid-over-gb)
+```
+
+`--json`，`results` 中对应条目：
+
+```json
+{"local_path": "/data/movie.mkv", "remote_dir": "/remote/dir", "size": 6442450944,
+ "skipped": true, "skip_reason": "not eligible for rapid upload and larger than 5 GB (--skip-non-rapid-over-gb)"}
+```
+
+### 10.4 为便于合并上游所做的拆分
+
+本功能没有修改任何既有行，改动全部是“新文件 + 纯插入”：
+
+| 文件 | 性质 | 改动 |
+|------|------|------|
+| `cli/cmd/upload_skip.go` | 新增 | 参数注册、阈值判断、`skippedUpload`、`recordSkipped` |
+| `cli/cmd/upload_skip_test.go` | 新增 | 单测，以及走真实 `uploadFile` 流程的离线测试 |
+| `pkg/driver/upload_fallback.go` | 新增 | `UploadMultipartWithFallbackGuard` 与 `checkFallbackGuard` |
+| `pkg/driver/upload_fallback_test.go` | 新增 | canned transport 离线覆盖 5 条路径 |
+| `cli/cmd/upload.go` | 与上游重叠 | 纯插入 4 处共 11 行（10.2 的钩子 1、4，`uploadOutcome` 两个字段，单文件汇总） |
+| `pkg/driver/upload_resume.go` | 本分支独有 | 调用守卫 2 处（钩子 2、3）+ 文档 1 段 |
+| `pkg/driver/option.go` | 上游文件 | 仅插入 `UploadMultipartOptions.FallbackGuard` 字段 |
+| `pkg/driver/upload.go` | 上游文件 | **未改动** |
+
+合并上游后如有冲突，按 10.2 的钩子编号逐个确认仍在；上游若改写了 `doUploadFile` 或 `record`，只需重新插入对应的那几行。
+
+---
+
+## 11. 增量：上传控制面偶发响应异常重试
+
+### 11.1 现象
+
+一次 619 个文件的上传任务中有 9 个失败，错误集中在三类：
+
+1. `initupload` 响应解密失败，例如 `lz4 length ... out of bounds`；
+2. OSS callback 返回体不是 JSON，导致 `invalid character ... looking for beginning of object key string`；
+3. OSS 分片返回 `InvalidSecurityToken`，或 completion 阶段返回 `CallbackFailed`。
+
+这些错误都具有偶发性。分片本身可能已经成功上传，旧逻辑却因为一次控制面响应异常直接终止整个文件。
+
+### 11.2 修复
+
+| 异常点 | 行为 |
+|--------|------|
+| `initupload` 加密响应解密失败 | 识别为 `errUploadControlResponse`，最多请求 3 次，按 2s、4s 退避 |
+| `initupload` 响应 JSON 解析失败 | 同样进入控制面重试路径 |
+| OSS 上传分片返回 `InvalidSecurityToken` | 下一次重试前刷新 STS token 并重建 OSS bucket |
+| completion/callback 阶段返回 `CallbackFailed`、token 失效或 JSON 损坏 | 结束当前尝试前先重新调用 `initupload`；若文件已入库则命中秒传，否则开启新 OSS 会话 |
+
+`CallbackFailed` 的重试方式有意不复用旧 `uploadId`：callback 失败时客户端无法确定 115 是否已经落库。重新执行 `initupload` 可以先做一次服务端去重检查；已入库的文件会立即秒传结束，避免盲目重传对象数据。若仍未入库，才重新发起 OSS 上传。
+
+### 11.3 验证
+
+新增离线单测覆盖可重试错误分类与 `initupload` 控制面错误标记：
+
+```bash
+go test ./pkg/driver -run 'Upload|Checkpoint|Fallback|Decrypt|Rapid|Retry'
+go test ./pkg/crypto/... ./cli/...
+go build ./...
+```
+
+完整 `go test ./pkg/driver` 会触发依赖 localhost HTTP test server 的 UA 用例；在受限沙箱中该测试因无法监听端口失败，与本次上传修复无关。
